@@ -2533,8 +2533,16 @@ impl<'a> Lower<'a> {
         // runs it on a WGP, two CUs with a cache each, and a read after the barrier found a line
         // another CU's wave had rewritten still holding the old bytes (the face rig's
         // `0aa7934094794dbf`: a stage read a value of two stages before, the mouths tore).
-        // `LARP_COHERENT_VIEWS=0`: not so. (Ported from blueoutpost/CNF-Larp-linux-amd.)
+        // Single-wave groups (<= 32 threads) always execute on one CU and can keep L1 caching.
+        // `LARP_COHERENT_VIEWS=0`: disable completely. (Ported from blueoutpost/CNF-Larp-linux-amd.)
+        let multi_wave_group = match x.native.io {
+            StageIo::Cs(cs) => {
+                cs.threads[0].saturating_mul(cs.threads[1]).saturating_mul(cs.threads[2]) > 32
+            }
+            _ => false,
+        };
         if matches!(x.native.stage, HwStage::Cs)
+            && multi_wave_group
             && writes_uavs
             && insts().any(|i| i.name() == "s_barrier")
             && insts().any(|i| {
