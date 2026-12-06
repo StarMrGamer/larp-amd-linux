@@ -736,6 +736,16 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
+    /// Coalesce global barriers that share the same `(SyncBefore, SyncAfter)`
+    /// pair into a single entry with the exact union of their access masks.
+    /// Avoids redundant L1/L2 cache flushes and wave stalls on RADV/vkd3d-proton
+    /// without ever widening any sync scope.
+    fn coalesce(&mut self) {
+        if barrier_coalesce_enabled() {
+            coalesce_globals(&mut self.kept);
+        }
+    }
+
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
@@ -1024,6 +1034,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        read.coalesce();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1602,5 +1613,79 @@ pub(crate) mod stats {
             c[SYNC_420],
             c[SYNC_418],
         );
+    }
+}
+
+fn barrier_coalesce_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let off = std::env::var("LARP_OPT_BARRIER_COALESCE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        let on = !off;
+        tracing::info!(on, "perf: global barrier coalescing (LARP_OPT_BARRIER_COALESCE)");
+        on
+    })
+}
+
+#[inline]
+fn combine_access(a: u32, b: u32) -> u32 {
+    if a == ACCESS_COMMON || b == ACCESS_COMMON {
+        ACCESS_COMMON
+    } else if a == ACCESS_NO_ACCESS {
+        b
+    } else if b == ACCESS_NO_ACCESS {
+        a
+    } else {
+        a | b
+    }
+}
+
+fn coalesce_globals(kept: &mut Vec<Global>) {
+    if kept.len() <= 1 {
+        return;
+    }
+    let mut out = 0usize;
+    for i in 0..kept.len() {
+        let g = kept[i];
+        if let Some(existing) = kept[..out].iter_mut().find(|e| e.sync == g.sync) {
+            existing.access[0] = combine_access(existing.access[0], g.access[0]);
+            existing.access[1] = combine_access(existing.access[1], g.access[1]);
+        } else {
+            kept[out] = g;
+            out += 1;
+        }
+    }
+    kept.truncate(out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesces_matching_sync_pairs_and_preserves_distinct_syncs() {
+        let mut kept = vec![
+            Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] },
+            Global { sync: [SYNC_COPY, SYNC_ALL_SHADING], access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE] },
+            Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS] },
+            Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT] },
+        ];
+        coalesce_globals(&mut kept);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].sync, [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING]);
+        assert_eq!(kept[0].access[0], ACCESS_UNORDERED_ACCESS);
+        assert_eq!(kept[0].access[1], ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS | ACCESS_INDIRECT_ARGUMENT);
+        assert_eq!(kept[1].sync, [SYNC_COPY, SYNC_ALL_SHADING]);
+        assert_eq!(kept[1].access, [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE]);
+    }
+
+    #[test]
+    fn combine_access_handles_common_and_no_access() {
+        assert_eq!(combine_access(ACCESS_COMMON, ACCESS_SHADER_RESOURCE), ACCESS_COMMON);
+        assert_eq!(combine_access(ACCESS_UNORDERED_ACCESS, ACCESS_COMMON), ACCESS_COMMON);
+        assert_eq!(combine_access(ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE), ACCESS_SHADER_RESOURCE);
+        assert_eq!(combine_access(ACCESS_UNORDERED_ACCESS, ACCESS_NO_ACCESS), ACCESS_UNORDERED_ACCESS);
+        assert_eq!(combine_access(ACCESS_NO_ACCESS, ACCESS_NO_ACCESS), ACCESS_NO_ACCESS);
     }
 }
